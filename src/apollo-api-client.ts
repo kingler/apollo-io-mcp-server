@@ -28,9 +28,10 @@ export class ApolloAPIClient {
     this.apiKey = apiKey;
   }
 
-  async searchPeople(params: ApolloSearchParams): Promise<ApolloResponse> {
-    // Validate parameters
-    if (!params.job_titles && !params.industries && !params.company_sizes && !params.locations) {
+  async searchPeople(params: any): Promise<ApolloResponse> {
+    // Don't validate here - let Apollo API handle validation
+    // Just ensure we have some parameters
+    if (!params || Object.keys(params).length === 0) {
       throw new Error("At least one search parameter is required");
     }
 
@@ -39,7 +40,7 @@ export class ApolloAPIClient {
       await Promise.race(this.requestQueue);
     }
 
-    const requestPromise = this.makeRequest("/people/search", "POST", params);
+    const requestPromise = this.makeRequest("/mixed_people/search", "POST", params);
     this.requestQueue.push(requestPromise);
 
     try {
@@ -136,7 +137,55 @@ export class ApolloAPIClient {
     return this.makeRequest("/usage_reports", "GET", params);
   }
 
-  private async makeRequest(endpoint: string, method: string, data?: any): Promise<any> {
+  async getCreditBalance(): Promise<{ total_credits: number; used_credits: number; remaining_credits: number }> {
+    try {
+      // The /usage_reports endpoint requires a MASTER API key
+      // https://docs.apollo.io/reference/view-api-usage-stats
+      // Regular API keys will get a 403 response
+      
+      const currentDate = new Date();
+      const startOfMonth = new Date(currentDate.getFullYear(), currentDate.getMonth(), 1);
+      
+      const params = {
+        start_date: startOfMonth.toISOString().split('T')[0],
+        end_date: currentDate.toISOString().split('T')[0]
+      };
+      
+      const response = await this.makeRequest("/usage_reports", "GET", params);
+      
+      if (response && response.credit_usage) {
+        // Response contains credit usage information
+        const totalUsed = (response.credit_usage.email_credits || 0) + 
+                         (response.credit_usage.phone_credits || 0) + 
+                         (response.credit_usage.export_credits || 0);
+        
+        // Get plan limits from the response or use defaults
+        const planLimit = response.credit_limit || 1000; // Basic plan typically has 1000 credits/month
+        
+        return {
+          total_credits: planLimit,
+          used_credits: totalUsed,
+          remaining_credits: planLimit - totalUsed
+        };
+      }
+      
+      // If no usage data (likely due to non-master key), use local tracking
+      const tracker = (await import('./credit-tracker.js')).CreditTracker.getInstance();
+      return tracker.getBalance();
+      
+    } catch (error: any) {
+      // Handle 403 (requires master key) or 404 (endpoint not available)
+      if (error.message?.includes('403') || error.message?.includes('Authentication')) {
+        console.warn('Credit balance requires master API key. Using local tracking.');
+      }
+      
+      // Fall back to local credit tracking
+      const tracker = (await import('./credit-tracker.js')).CreditTracker.getInstance();
+      return tracker.getBalance();
+    }
+  }
+
+  async makeRequest(endpoint: string, method: string, data?: any): Promise<any> {
     const url = `${this.baseUrl}${endpoint}`;
     const headers = {
       "X-Api-Key": this.apiKey,

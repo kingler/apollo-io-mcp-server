@@ -1,9 +1,10 @@
 import { CallToolRequest } from "@modelcontextprotocol/sdk/types.js";
 import { ApolloAPIClient } from "./apollo-api-client";
+import { CreditTracker } from "./credit-tracker";
 
 export class ApolloTools {
   private rateLimitTracker: Map<string, number[]> = new Map();
-  private readonly MAX_REQUESTS_PER_MINUTE = 60;
+  private MAX_REQUESTS_PER_MINUTE = 60;
   private readonly MAX_BULK_REQUESTS_PER_MINUTE = 30; // Bulk endpoints have 50% rate limit
   private apiKey: string;
   private apiClient: ApolloAPIClient | null = null;
@@ -17,6 +18,11 @@ export class ApolloTools {
       console.warn("APOLLO_API_KEY not set. Running in mock mode.");
     } else {
       this.apiClient = new ApolloAPIClient(this.apiKey);
+    }
+
+    // For testing environments, use more aggressive rate limiting
+    if (typeof process !== 'undefined' && process.env?.NODE_ENV === 'test') {
+      this.MAX_REQUESTS_PER_MINUTE = 3; // Lower limit for testing
     }
   }
 
@@ -36,6 +42,9 @@ export class ApolloTools {
       
       case "enrich-contact":
         return await this.enrichContact(args);
+      
+      case "enrich-by-id":
+        return await this.enrichById(args);
       
       case "create-email-sequence":
         return await this.createEmailSequence(args);
@@ -137,50 +146,288 @@ export class ApolloTools {
   }
 
   private async searchLeads(args: any) {
-    const { jobTitle, industry, companySize, location, limit = 25 } = args;
+    const { 
+      // Support both single values and arrays
+      jobTitle, 
+      jobTitles,
+      industry,
+      industries, 
+      companySize,
+      companySizes,
+      location,
+      locations,
+      seniorityLevel,
+      seniorityLevels,
+      limit = 25,
+      revealEmails = true,  // Default to true to reveal emails
+      revealPhones = false  // Default to false to save credits
+    } = args;
 
-    if (!jobTitle && !industry && !companySize && !location) {
+    // Normalize inputs to arrays
+    const jobTitleArray = jobTitles || (jobTitle ? [jobTitle] : []);
+    const industryArray = industries || (industry ? [industry] : []);
+    const companySizeArray = companySizes || (companySize ? [companySize] : []);
+    const locationArray = locations || (location ? [location] : []);
+    const seniorityArray = seniorityLevels || (seniorityLevel ? [seniorityLevel] : []);
+
+    if (jobTitleArray.length === 0 && industryArray.length === 0 && 
+        companySizeArray.length === 0 && locationArray.length === 0 && 
+        seniorityArray.length === 0) {
       throw new Error("Missing required parameters: at least one search criterion must be provided");
     }
 
-    try {
-      let results;
-      
-      if (this.apiClient) {
-        // Use real Apollo API
-        const searchParams = {
-          job_titles: jobTitle ? [jobTitle] : undefined,
-          industries: industry ? [industry] : undefined,
-          company_sizes: companySize ? [companySize] : undefined,
-          locations: location ? [location] : undefined,
-          limit
-        };
-        
-        const response = await this.apiClient.searchPeople(searchParams);
-        results = response.people || [];
-      } else {
-        // Use mock data when API key is not available
-        results = this.generateMockLeads(jobTitle, industry, companySize, location, limit);
-      }
-      
+    if (!this.apiClient) {
+      throw new Error("Apollo API key not configured. Please set APOLLO_API_KEY environment variable.");
+    }
+
+    // Build keywords from all search parameters for better results
+    const keywords = [
+      ...jobTitleArray,
+      ...industryArray,
+      ...locationArray
+    ].filter(k => k);
+    
+    // Use the mixed_people/search endpoint with correct parameter names
+    // Apollo API expects arrays for all filter parameters
+    const searchParams = {
+      q_keywords: keywords.length > 0 ? keywords.join(' ') : undefined,
+      q_person_titles: jobTitleArray.length > 0 ? jobTitleArray : undefined,
+      q_organization_industries: industryArray.length > 0 ? industryArray.map((i: string) => i.toLowerCase()) : undefined,
+      q_organization_num_employees_ranges: companySizeArray.length > 0 ? companySizeArray : undefined,
+      q_person_locations: locationArray.length > 0 ? locationArray : undefined,
+      q_person_seniorities: seniorityArray.length > 0 ? seniorityArray : undefined,
+      page: 1,
+      per_page: Math.min(limit, 100), // Apollo supports up to 100 per page
+      // CRITICAL: Add reveal parameters to unlock emails
+      reveal_personal_emails: revealEmails,
+      reveal_phone_number: revealPhones
+    };
+    
+    // Remove undefined parameters
+    const cleanParams = Object.fromEntries(
+      Object.entries(searchParams).filter(([_, v]) => v !== undefined)
+    );
+    
+    const response = await this.apiClient.searchPeople(cleanParams);
+    const people = response.people || [];
+    
+    if (people.length === 0) {
       return {
         content: [
           {
             type: "text",
-            text: `Found ${results.length} leads matching your criteria:\n\n${this.formatLeads(results)}`
-          }
-        ]
-      };
-    } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error searching leads: ${error instanceof Error ? error.message : "Unknown error"}`
+            text: "No leads found matching your criteria."
           }
         ]
       };
     }
+    
+    // Track how many emails were revealed (for credit usage)
+    let emailsRevealed = 0;
+    let phonesRevealed = 0;
+    
+    // Format real people data from Apollo
+    const formattedResults = people.map((person: any, index: number) => {
+      const name = person.name || `${person.first_name || ''} ${person.last_name || ''}`.trim() || "Unknown";
+      const title = person.title || "Unknown Title";
+      const company = person.organization?.name || person.employment_history?.[0]?.organization_name || "Unknown Company";
+      
+      // Check if email was successfully revealed
+      const emailLocked = person.email?.includes('email_not_unlocked') || 
+                         person.email?.includes('email_locked') ||
+                         !person.email;
+      const email = !emailLocked ? person.email : "Email locked (credits required or limit reached)";
+      if (!emailLocked && person.email) emailsRevealed++;
+      
+      // Check if phone was revealed
+      const phone = person.phone_numbers?.[0]?.sanitized_number || "Not revealed";
+      if (person.phone_numbers?.[0]?.sanitized_number) phonesRevealed++;
+      
+      const linkedin = person.linkedin_url || "Not available";
+      const location = person.city && person.state 
+        ? `${person.city}, ${person.state}` 
+        : person.country || "Unknown";
+      const seniority = person.seniority || "Unknown";
+      
+      return `• ${index + 1}. ${name}
+  Title: ${title}
+  Company: ${company}
+  Location: ${location}
+  Seniority: ${seniority}
+  Email: ${email}
+  Phone: ${phone}
+  LinkedIn: ${linkedin}`;
+    }).join('\n\n');
+    
+    // Track credit usage locally
+    const tracker = CreditTracker.getInstance();
+    if (emailsRevealed > 0) {
+      tracker.trackEmailReveal(emailsRevealed);
+    }
+    if (phonesRevealed > 0) {
+      tracker.trackPhoneReveal(phonesRevealed);
+    }
+    
+    // Get current credit balance (tries API first, falls back to local tracking)
+    let creditInfo = '';
+    try {
+      const balance = await this.apiClient.getCreditBalance();
+      const creditsUsedThisRequest = emailsRevealed + phonesRevealed;
+      
+      creditInfo = `\n\n💳 CREDIT BALANCE:
+  • Credits Used This Request: ${creditsUsedThisRequest}
+  • Remaining Credits: ${balance.remaining_credits} / ${balance.total_credits}
+  • Total Used: ${balance.used_credits} credits
+  ${balance.remaining_credits < 100 ? '⚠️ WARNING: Low credit balance!' : ''}`;
+      
+      // Add warning status
+      const status = tracker.getWarningStatus();
+      if (status === 'critical') {
+        creditInfo += '\n  🚨 CRITICAL: Less than 5% credits remaining!';
+      } else if (status === 'warning') {
+        creditInfo += '\n  ⚠️ WARNING: Less than 20% credits remaining!';
+      }
+    } catch (error) {
+      // If we can't get credit info from API, use local tracking
+      const balance = tracker.getBalance();
+      const creditsUsed = emailsRevealed + phonesRevealed;
+      creditInfo = `\n\n💳 ${CreditTracker.formatBalance(balance)}`;
+      if (creditsUsed > 0) {
+        creditInfo += `\n  • This Request: ${creditsUsed} credits (${emailsRevealed} emails${phonesRevealed > 0 ? `, ${phonesRevealed} phones` : ''})`;
+      }
+    }
+    
+    // Get final balance for response
+    const finalBalance = await this.apiClient.getCreditBalance().catch(() => tracker.getBalance());
+    
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Found ${people.length} leads matching your criteria:${creditInfo}\n\n${formattedResults}`
+        }
+      ],
+      credits: {
+        total_credits: finalBalance.total_credits,
+        used_credits: finalBalance.used_credits,
+        remaining_credits: finalBalance.remaining_credits,
+        this_request: emailsRevealed + phonesRevealed
+      }
+    };
+  }
+
+  private async enrichById(args: any) {
+    const { apolloId, revealEmails = true, revealPhones = false } = args;
+
+    if (!apolloId) {
+      throw new Error("Missing required parameter: apolloId");
+    }
+
+    if (!this.apiClient) {
+      throw new Error("Apollo API key not configured. Please set APOLLO_API_KEY environment variable.");
+    }
+
+    // Use the people/match endpoint with ID
+    const response = await this.apiClient.makeRequest('/people/match', 'POST', {
+      id: apolloId,
+      reveal_personal_emails: revealEmails,
+      reveal_phone_number: revealPhones
+    });
+    
+    if (!response || !response.person) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Contact not found for Apollo ID: ${apolloId}`
+          }
+        ]
+      };
+    }
+
+    const person = response.person;
+    
+    // Extract emails - check both work email and personal emails
+    let email = person.email;
+    let personalEmails = person.personal_emails || [];
+    
+    // If work email is locked but we have personal emails, use those
+    if (email?.includes('unlock') && personalEmails.length > 0) {
+      email = personalEmails[0];
+    }
+    
+    // Track and count credits used
+    const tracker = CreditTracker.getInstance();
+    let creditsUsed = 0;
+    if (revealEmails && email && !email.includes('unlock')) {
+      creditsUsed++;
+      tracker.trackEmailReveal(1);
+    }
+    if (revealPhones && person.phone_numbers?.length > 0) {
+      creditsUsed++;
+      tracker.trackPhoneReveal(1);
+    }
+
+    // Get credit balance after enrichment (tries API first, falls back to local)
+    let creditBalance = null;
+    try {
+      creditBalance = await this.apiClient.getCreditBalance();
+    } catch (error) {
+      creditBalance = tracker.getBalance();
+    }
+
+    const enrichedData = {
+      apolloId: apolloId,
+      name: person.name || "Unknown",
+      title: person.title || "Unknown",
+      company: person.organization?.name || person.organization_name || "Unknown",
+      email: email || "Not revealed",
+      personalEmails: personalEmails,
+      phone: person.phone_numbers?.[0]?.sanitized_number || "Not revealed",
+      linkedIn: person.linkedin_url || "Not available",
+      location: person.city && person.state ? `${person.city}, ${person.state}` : person.country || "Unknown",
+      seniority: person.seniority || "Unknown",
+      emailStatus: person.email_status || "Unknown",
+      creditsUsed: creditsUsed
+    };
+
+    // Build credit info string
+    let creditInfo = `\nCredits Used: ${enrichedData.creditsUsed}`;
+    if (creditBalance) {
+      const newBalance = creditBalance.remaining_credits - creditsUsed;
+      creditInfo = `\n💳 CREDIT BALANCE:
+  • Credits Used This Request: ${creditsUsed}
+  • Remaining Credits: ${newBalance} / ${creditBalance.total_credits}
+  • Usage Today: ${creditBalance.used_credits} credits
+  ${newBalance < 20 ? '⚠️ WARNING: Low credit balance!' : ''}`;
+    }
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Enriched contact by Apollo ID:
+Apollo ID: ${enrichedData.apolloId}
+Name: ${enrichedData.name}
+Title: ${enrichedData.title}
+Company: ${enrichedData.company}
+Location: ${enrichedData.location}
+Email: ${enrichedData.email}
+Personal Emails: ${enrichedData.personalEmails.length > 0 ? enrichedData.personalEmails.join(', ') : 'None'}
+Phone: ${enrichedData.phone}
+LinkedIn: ${enrichedData.linkedIn}
+Seniority: ${enrichedData.seniority}
+Email Status: ${enrichedData.emailStatus}
+${creditInfo}`
+        }
+      ],
+      credits: creditBalance ? {
+        total_credits: creditBalance.total_credits,
+        used_credits: creditBalance.used_credits,
+        remaining_credits: creditBalance.remaining_credits,
+        this_request: creditsUsed
+      } : undefined
+    };
   }
 
   private async enrichContact(args: any) {
@@ -190,47 +437,45 @@ export class ApolloTools {
       throw new Error("Missing required parameter: email");
     }
 
-    try {
-      // Simulate contact enrichment
-      if (email === "nonexistent@example.com") {
-        return {
-          content: [
-            {
-              type: "text",
-              text: "Contact not found in Apollo.io database"
-            }
-          ]
-        };
-      }
+    if (!this.apiClient) {
+      throw new Error("Apollo API key not configured. Please set APOLLO_API_KEY environment variable.");
+    }
 
-      const enrichedData = {
-        email,
-        name: "John Doe",
-        title: "CEO",
-        company: "JetVision",
-        phone: "+1-555-0123",
-        linkedIn: linkedinUrl || "https://linkedin.com/in/johndoe",
-        twitter: "@johndoe"
-      };
-
+    const response = await this.apiClient.enrichContact(email);
+    
+    if (!response || !response.person) {
       return {
         content: [
           {
             type: "text",
-            text: `Enriched contact data:\n${JSON.stringify(enrichedData, null, 2)}`
-          }
-        ]
-      };
-    } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error enriching contact: ${error instanceof Error ? error.message : "Unknown error"}`
+            text: `Contact not found in Apollo.io database for email: ${email}`
           }
         ]
       };
     }
+
+    const person = response.person;
+    const enrichedData = {
+      email: person.email || email,
+      name: person.name || "Unknown",
+      title: person.title || "Unknown",
+      company: person.organization_name || "Unknown",
+      phone: person.phone_numbers?.[0]?.sanitized_number || "Not available",
+      linkedIn: person.linkedin_url || linkedinUrl || "Not available",
+      twitter: person.twitter_url || "Not available",
+      location: person.city ? `${person.city}, ${person.state || ''} ${person.country || ''}`.trim() : "Unknown",
+      seniority: person.seniority || "Unknown",
+      departments: person.departments || []
+    };
+
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Enriched contact data:\n${JSON.stringify(enrichedData, null, 2)}`
+        }
+      ]
+    };
   }
 
   private async createEmailSequence(args: any) {
@@ -275,44 +520,55 @@ export class ApolloTools {
       throw new Error("Missing required parameter: domain");
     }
 
-    // Simulate rate limiting for testing
-    const requests = this.rateLimitTracker.get("get-account-data") || [];
-    if (requests.length > 8) {
-      throw new Error("Rate limit exceeded. Please try again later.");
+    if (!this.apiClient) {
+      throw new Error("Apollo API key not configured. Please set APOLLO_API_KEY environment variable.");
     }
 
-    try {
-      const accountData = {
-        domain,
-        companyName: domain.replace(".com", "").charAt(0).toUpperCase() + domain.slice(1).replace(".com", ""),
-        industry: "Aviation",
-        employeeCount: 150,
-        revenue: "$50M-$100M",
-        headquarters: "San Francisco, CA",
-        contacts: includeContacts ? [
-          { name: "Jane Smith", title: "VP Sales", email: `jane@${domain}` },
-          { name: "Bob Johnson", title: "Director of Operations", email: `bob@${domain}` }
-        ] : []
-      };
-
+    const response = await this.apiClient.getAccountByDomain(domain);
+    const account = response.accounts?.[0] || response;
+    
+    if (!account || !account.id) {
       return {
         content: [
           {
             type: "text",
-            text: `Account data for ${domain}:\n${JSON.stringify(accountData, null, 2)}`
-          }
-        ]
-      };
-    } catch (error) {
-      return {
-        content: [
-          {
-            type: "text",
-            text: `Error retrieving account data: ${error instanceof Error ? error.message : "Unknown error"}`
+            text: `No account data found for domain: ${domain}`
           }
         ]
       };
     }
+    
+    const formattedData: any = {
+      domain: account.domain || domain,
+      companyName: account.name || "Unknown",
+      industry: account.industry || "Unknown",
+      employeeCount: account.employee_count || "Unknown",
+      revenue: account.estimated_annual_revenue || "Unknown",
+      headquarters: account.headquarters_location || "Unknown",
+      description: account.description || "No description available",
+      website: account.website_url || domain,
+      linkedin: account.linkedin_url || "Not available",
+      twitter: account.twitter_url || "Not available"
+    };
+    
+    // Add contacts if requested and available
+    if (includeContacts && account.contacts && account.contacts.length > 0) {
+      formattedData.contacts = account.contacts.map((contact: any) => ({
+        name: contact.name,
+        title: contact.title,
+        email: contact.email,
+        linkedin: contact.linkedin_url
+      }));
+    }
+    
+    return {
+      content: [
+        {
+          type: "text",
+          text: `Account data for ${domain}:\n${JSON.stringify(formattedData, null, 2)}`
+        }
+      ]
+    };
   }
 
   private async trackEngagement(args: any) {
@@ -356,24 +612,7 @@ export class ApolloTools {
     }
   }
 
-  private generateMockLeads(jobTitle?: string, industry?: string, companySize?: string, location?: string, limit: number = 25) {
-    const leads = [];
-    const count = Math.min(limit, 10); // Limit mock data
-    
-    for (let i = 0; i < count; i++) {
-      leads.push({
-        name: `Lead ${i + 1}`,
-        title: jobTitle || "Executive",
-        company: `Company ${i + 1}`,
-        industry: industry || "Various",
-        size: companySize || "50-200",
-        location: location || "United States",
-        email: `lead${i + 1}@example.com`
-      });
-    }
-    
-    return leads;
-  }
+  // Mock data generation removed - using only real Apollo API data
 
   private formatLeads(leads: any[]) {
     return leads.map(lead => 
